@@ -1,0 +1,13 @@
+---
+/** Two things side by side, one above the other on a narrow screen. */
+---
+
+<div class="pair"><slot /></div>
+
+<style>
+  .pair {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr));
+    gap: 1rem;
+  }
+</style>

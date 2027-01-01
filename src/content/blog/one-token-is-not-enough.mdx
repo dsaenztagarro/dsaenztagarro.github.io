@@ -1,0 +1,379 @@
+---
+title: "One token is not enough: MCP, OAuth and the exchange in between"
+date: 2027-01-01 09:00:00 +0100
+description: "An MCP server in front of an API receives a token and needs one. They must not be the same token. A step-by-step tour of the OAuth protocols an MCP server uses, the flaw in forwarding a token, and how RFC 8693 token exchange fixes it."
+tags:
+  - mcp
+  - oauth
+  - security
+  - mcp-rune
+  - engineer
+---
+
+import Cast from '../../components/diagrams/Cast.astro';
+import Pair from '../../components/diagrams/Pair.astro';
+import Sequence from '../../components/diagrams/Sequence.astro';
+import TokenCard from '../../components/diagrams/TokenCard.astro';
+
+export const client = { id: 'client', label: 'MCP client', sub: 'Claude Desktop' };
+export const server = { id: 'server', label: 'MCP server', sub: 'engineer-mcp' };
+export const api = { id: 'api', label: 'API', sub: 'Engineer' };
+export const identity = { id: 'identity', label: 'Authorization server', sub: 'Identity' };
+
+My MCP server received one access token and used it twice: once to decide who was calling, and once more to call the API behind it. It worked for months. It was also wrong, in a way the MCP specification forbids in one sentence.
+
+This post explains why, from the ground up. It walks through the small OAuth protocols an MCP server relies on, one question at a time, then shows the flaw in forwarding a token, and then how **RFC 8693 token exchange** removes it. Every claim about a specification names its section, so you can check it.
+
+## The cast
+
+Four parties take part. The running example is [engineer-mcp](/blog/inside-engineer-mcp/), the MCP server in front of my Engineer API, but nothing here is specific to it.
+
+<figure>
+  <Cast />
+  <figcaption>Solid arrows carry requests. Dashed arrows are questions put to the authorization server.</figcaption>
+</figure>
+
+Read the bottom row from left to right: the client calls a tool, and the server turns it into API requests. The detail that matters for the rest of the post is that **two** of these parties receive tokens. The MCP server is a *resource server*: it is handed a bearer token and must decide whether to honour it. So is the API. Two resource servers in a chain, and so far one token.
+
+## Five questions, five small protocols
+
+OAuth looks large because it is many small documents. Each answers one question.
+
+### 1. Where do I get a token for this server?
+
+A client that has never seen the server just calls it. The refusal says where to go next. This is **Protected Resource Metadata**, RFC 9728: the `resource_metadata` parameter of the `WWW-Authenticate` header (§5.1) points at a document under `/.well-known/oauth-protected-resource` (§3), which names the resource and its authorization servers (§2).
+
+```http
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer resource_metadata="https://mcp.example/.well-known/oauth-protected-resource/mcp"
+```
+
+```json
+{
+  "resource": "https://mcp.example/mcp",
+  "authorization_servers": ["https://id.example"],
+  "scopes_supported": ["read", "write"]
+}
+```
+
+Remember the value of `resource`. It is the name the MCP server answers to, and it comes back twice.
+
+### 2. How does the user approve, without the client seeing a password?
+
+The **authorization code** grant (RFC 6749 §4.1): the client sends the user's browser to the authorization server, the user signs in there, and the browser comes back with a one-time code that the client trades for a token.
+
+A code travelling through a browser can be stolen, so **PKCE** (RFC 7636) ties it to the client that started. The client invents a secret, the *code verifier* (§4.1), and sends only its hash, the *code challenge* (§4.2). When it redeems the code it shows the verifier, and the server checks the two match before it returns a token (§4.6).
+
+### 3. A token for whom?
+
+This is the question the whole post turns on. **Resource Indicators**, RFC 8707 §2, add one parameter to both requests: `resource`, the name of the server the token is meant for. The authorization server records it on the token, and the token becomes *audience-restricted*: good at that resource, and nowhere else.
+
+MCP makes this mandatory. Clients "MUST implement Resource Indicators", and the parameter "MUST be included in both authorization requests and token requests" ([MCP authorization, *Resource Parameter Implementation*](https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization)).
+
+<figure>
+  <Sequence
+    id="getting-a"
+    label="The client is refused by the MCP server with a pointer to its metadata, reads the metadata, sends the user to the authorization server with a PKCE challenge and the resource it wants, and trades the returned code and its verifier for token A, which is issued for the MCP server."
+    actors={[client, server, identity]}
+    steps={[
+      { phase: 'Discovery · RFC 9728' },
+      { from: 'client', to: 'server', text: 'POST /mcp, with no token' },
+      { from: 'server', to: 'client', text: '401, and where the metadata is', detail: 'WWW-Authenticate: Bearer resource_metadata="…"', reply: true },
+      { from: 'client', to: 'server', text: 'GET the metadata' },
+      { from: 'server', to: 'client', text: 'who I am, and who issues my tokens', detail: 'resource, authorization_servers', reply: true },
+      { phase: 'Authorization · RFC 6749 §4.1, RFC 7636, RFC 8707' },
+      { from: 'client', to: 'identity', text: 'the user signs in and approves', detail: 'code_challenge=… resource=https://mcp.example/mcp' },
+      { from: 'identity', to: 'client', text: 'a one-time code', reply: true },
+      { from: 'client', to: 'identity', text: 'the code, and the verifier', detail: 'code=… code_verifier=… resource=https://mcp.example/mcp' },
+      { from: 'identity', to: 'client', text: 'token A, issued for the MCP server', reply: true, tone: 'a' },
+    ]}
+  />
+  <figcaption>How the client gets token A. From here on, A is always drawn in indigo.</figcaption>
+</figure>
+
+### 4. How is the token carried?
+
+In a header (RFC 6750 §2.1):
+
+```http
+POST /mcp HTTP/1.1
+Authorization: Bearer A
+```
+
+The word *bearer* is the warning. RFC 6750 §1.2 defines a bearer token as one that "any party in possession of the token" can use. Nothing proves that the sender is the party it was issued to. Whoever holds it, has it.
+
+### 5. Is this token good?
+
+The token is an opaque string, so the server that receives it asks the authorization server. This is **introspection**, RFC 7662. The answer (§2.2) says whether the token is active, who the user is, what it may do, and, when the token was bound to a resource, for whom it was issued:
+
+<figure>
+  <TokenCard
+    title="Token A, as the authorization server describes it"
+    tone="a"
+    mark="aud"
+    fields={[
+      ['active', 'true'],
+      ['sub', '42'],
+      ['scope', 'read write'],
+      ['client_id', 'claude-desktop'],
+      ['aud', 'https://mcp.example/mcp'],
+      ['exp', '1798790400'],
+    ]}
+    note="aud is the resource from step 3. RFC 7662 §2.2 calls it the intended audience for the token."
+  />
+</figure>
+
+The MCP server reads `aud`, sees its own name, and lets the request in. MCP requires exactly this: servers "MUST validate that access tokens were issued specifically for them as the intended audience" (*Token Handling*).
+
+That is everything needed to get a request from the client **into** the MCP server. The trouble starts when the server needs to get **out**.
+
+## The flow I had: one token, used twice
+
+A tool call becomes an API request, and the API wants a token too. The MCP server is holding one. So it sent it on.
+
+<figure>
+  <Sequence
+    id="before"
+    label="Before: the client sends token A to the MCP server, which checks it with the authorization server and then sends the same token A to the API. The API checks that it is active and has the scope, and answers."
+    actors={[client, server, api, identity]}
+    steps={[
+      { from: 'client', to: 'server', text: 'call a tool', detail: 'Authorization: Bearer A', tone: 'a' },
+      { from: 'server', to: 'identity', text: 'is A good?' },
+      { from: 'identity', to: 'server', text: 'active, and issued for you', reply: true },
+      { from: 'server', to: 'api', text: 'the same token, sent on', detail: 'Authorization: Bearer A', tone: 'bad' },
+      { from: 'api', to: 'identity', text: 'is A good?' },
+      { from: 'identity', to: 'api', text: 'active, scope read write', reply: true },
+      { note: ['Checks that the token is active', 'and has the scope.', 'Cannot ask: was it issued for me?'], at: 'api', tone: 'bad' },
+      { from: 'api', to: 'server', text: '200', reply: true },
+      { from: 'server', to: 'client', text: 'the tool result', reply: true },
+    ]}
+  />
+  <figcaption>One token, accepted by two servers. The red arrow is the one the specification forbids.</figcaption>
+</figure>
+
+Look at the note on the API's lifeline. The API could not check the audience even if it wanted to: token A names the MCP server, so an API that insisted on its own name would refuse every request. To make the chain work, the API had to **ignore** whom the token was for. A token accepted by two services has, in effect, no audience at all.
+
+## What is wrong with it
+
+**A token for the MCP server is a key to the API.** Anyone who obtains A, from a log line, a proxy, a bug in the newest and most exposed service in the chain, can skip the MCP server and call the API directly. Bearer means nobody asks how they came by it.
+
+<figure>
+  <Sequence
+    id="replay"
+    label="Replay, before: someone who holds token A sends it straight to the API, which finds it active and answers."
+    actors={[{ id: 'thief', label: 'Anyone holding A' }, api, identity]}
+    steps={[
+      { from: 'thief', to: 'api', text: 'straight to the API', detail: 'Authorization: Bearer A', tone: 'bad' },
+      { from: 'api', to: 'identity', text: 'is A good?' },
+      { from: 'identity', to: 'api', text: 'active, scope read write', reply: true },
+      { from: 'api', to: 'thief', text: '200, here is the data', reply: true, tone: 'bad' },
+    ]}
+  />
+  <figcaption>Whatever the MCP server limits, which tools exist, how often they run, is not in the way.</figcaption>
+</figure>
+
+**The API cannot tell which door a request came through.** Its logs name a user and a client, and both are the same whether the request came through the MCP server or around it.
+
+**The specification says no.** "The MCP server MUST NOT pass through the token it received from the MCP client" (MCP authorization, *Access Token Privilege Restriction*). The [security best practices](https://modelcontextprotocol.io/specification/2025-06-18/basic/security_best_practices) name the pattern *token passthrough* and list what it costs: security controls circumvented, a broken audit trail, a blurred trust boundary.
+
+### Two workarounds I built, and removed
+
+Before fixing it properly I had two other ways for a server to act for a user at the API. Both are gone, and both failed for the same reason.
+
+- **A machine token route.** The MCP server had an endpoint that handed out a token obtained with the server's own credentials, for automations with no user at a keyboard. It did not authenticate whoever asked. That is not a subtle flaw.
+- **Impersonation.** A service account flagged as an administrator called the API with its own token and a header naming the user to act as. One credential could be every user, the token said nothing about the person, and the API had to believe a header. The API now answers that header with a 403.
+
+Each answered "how does one server act for a user at another?" without asking the only party that knows who the user is and what they agreed to. RFC 8693 is that party's answer.
+
+## RFC 8693, one parameter at a time
+
+Token exchange is one more grant at the token endpoint. The MCP server presents the token it was given and asks for another, for a different audience.
+
+```http
+POST /oauth/token HTTP/1.1
+Host: id.example
+Authorization: Basic <the MCP server's client id and secret>
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=urn:ietf:params:oauth:grant-type:token-exchange
+&subject_token=A
+&subject_token_type=urn:ietf:params:oauth:token-type:access_token
+&audience=https://api.example
+&requested_token_type=urn:ietf:params:oauth:token-type:access_token
+```
+
+| Parameter (RFC 8693 §2.1) | | What it says |
+| --- | --- | --- |
+| `grant_type` | required | "This is a token exchange", as a URN |
+| `subject_token` | required | The token the request is made on behalf of: A |
+| `subject_token_type` | required | What kind of thing A is. §3 defines the identifiers |
+| `audience` or `resource` | optional | Where the new token will be used. `resource` is a URI, `audience` a name the authorization server knows |
+| `scope` | optional | What the new token may do |
+| `requested_token_type` | optional | What kind of token to issue |
+| `actor_token` | optional | Who is acting, when that is a different party from the subject. Not sent here |
+
+**Who is asking?** The MCP server, as a client with a secret: "Client authentication to the authorization server is done using the normal mechanisms provided by OAuth 2.0" (§2.1). This is new. Until now the server only ever asked about tokens. Now it asks *for* one, and it can be refused.
+
+The answer (§2.2.1) is an ordinary token response with one extra required member, `issued_token_type`:
+
+```json
+{
+  "access_token": "B",
+  "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+  "token_type": "Bearer",
+  "expires_in": 1740,
+  "scope": "read write"
+}
+```
+
+### What the authorization server must decide
+
+The RFC defines the message and leaves the policy to the server that issues tokens. A token-exchange endpoint that says yes to everything is worse than no endpoint, so this is where the care goes. Mine checks, in this order:
+
+1. **The client may exchange at all.** It is confidential, and an operator has listed the resources it serves and the audiences it may ask for. No other client has the grant.
+2. **The request is well formed.** A subject token and its type, access tokens only, no actor token.
+3. **The subject token is the client's own to trade.** It is active, it belongs to a user, and its audience is one of the resources this client serves. A token issued for some other server cannot be laundered through this one.
+4. **The target is on the client's list.** Exactly one of `resource` and `audience`, and one the operator allowed.
+5. **The scope never grows.** The new token can do at most what A could.
+6. **The lifetime never grows.** The new token expires no later than A, and comes with no refresh token.
+
+A bad subject token is refused with `invalid_request` and a target off the list with `invalid_target`, as §2.2.2 prescribes.
+
+One note on vocabulary. RFC 8693 §1.1 distinguishes *delegation*, where the acting party keeps "its own identity separate from" the user, from *impersonation*, where it does not. With no actor token, the token issued here is simply the user's. It still records which client asked for it, so introspection shows both the user and the MCP server. That is a long way from the administrator header above: the user's own token is the only thing that can be exchanged, and the authorization server decides.
+
+## The new flow: two tokens
+
+<figure>
+  <Sequence
+    id="after"
+    label="After: the client sends token A to the MCP server, which checks it, then exchanges it at the authorization server for token B, issued for the API. The server sends B to the API, which checks that B is active, has the scope and was issued for the API."
+    actors={[client, server, api, identity]}
+    steps={[
+      { from: 'client', to: 'server', text: 'call a tool', detail: 'Authorization: Bearer A', tone: 'a' },
+      { from: 'server', to: 'identity', text: 'is A good?' },
+      { from: 'identity', to: 'server', text: 'active, and issued for you', reply: true },
+      { phase: 'Token exchange · RFC 8693' },
+      { from: 'server', to: 'identity', text: 'trade A for a token for the API', detail: 'subject_token=A audience=https://api.example', tone: 'a' },
+      { note: ['May this client exchange? Is A its own?', 'Is the target on its list?', 'Scope and lifetime never grow.'], at: 'identity', tone: 'b' },
+      { from: 'identity', to: 'server', text: 'token B, issued for the API', reply: true, tone: 'b' },
+      { phase: 'The API request' },
+      { from: 'server', to: 'api', text: 'a token of the API’s own', detail: 'Authorization: Bearer B', tone: 'b' },
+      { from: 'api', to: 'identity', text: 'is B good?' },
+      { from: 'identity', to: 'api', text: 'active, scope read write, issued for you', reply: true },
+      { from: 'api', to: 'server', text: '200', reply: true },
+      { from: 'server', to: 'client', text: 'the tool result', reply: true },
+    ]}
+  />
+  <figcaption>Token A stops at the MCP server. Token B, in green, is the only one the API ever sees.</figcaption>
+</figure>
+
+Side by side, the two tokens describe the same user and differ in the one member that matters:
+
+<figure>
+  <Pair>
+    <TokenCard
+      title="Token A: from the client"
+      tone="a"
+      mark="aud"
+      fields={[
+        ['sub', '42'],
+        ['scope', 'read write'],
+        ['client_id', 'claude-desktop'],
+        ['aud', 'https://mcp.example/mcp'],
+      ]}
+      note="Good at the MCP server. Refused by the API."
+    />
+    <TokenCard
+      title="Token B: from the exchange"
+      tone="b"
+      mark="aud"
+      fields={[
+        ['sub', '42'],
+        ['scope', 'read write'],
+        ['client_id', 'engineer-mcp'],
+        ['aud', 'https://api.example'],
+      ]}
+      note="Good at the API. Never leaves the MCP server, and expires no later than A."
+    />
+  </Pair>
+</figure>
+
+Now the API can finally ask the question it had to skip. Its whole change is a few lines:
+
+```ruby
+if !token.active?
+  render_unauthorized("Invalid or expired token")
+elsif !token.for_audience?(config.oauth.api_audience)
+  # RFC 8707 §2: the token was issued for another resource
+  render_unauthorized("This token was issued for another service")
+end
+```
+
+And the replay from before ends differently:
+
+<figure>
+  <Sequence
+    id="replay-refused"
+    label="Replay, after: someone who holds token A sends it straight to the API. The authorization server says it was issued for the MCP server, and the API answers 401."
+    actors={[{ id: 'thief', label: 'Anyone holding A' }, api, identity]}
+    steps={[
+      { from: 'thief', to: 'api', text: 'straight to the API', detail: 'Authorization: Bearer A', tone: 'a' },
+      { from: 'api', to: 'identity', text: 'is A good?' },
+      { from: 'identity', to: 'api', text: 'active, but issued for the MCP server', reply: true },
+      { from: 'api', to: 'thief', text: '401 invalid_token', reply: true, tone: 'stop' },
+    ]}
+  />
+  <figcaption>The same request as before. A leak at the MCP server no longer opens the API.</figcaption>
+</figure>
+
+| | Accepted by the MCP server | Accepted by the API |
+| --- | --- | --- |
+| **Before:** token A | yes | **yes** |
+| **After:** token A | yes | no |
+| **After:** token B | no | yes |
+
+### The cache
+
+An exchange on every tool call would double the traffic to the authorization server. In [mcp-rune](https://github.com/mcp-rune/mcp-rune), the framework under engineer-mcp, token B is kept in memory until thirty seconds before it expires. The cache is keyed by the user and a digest of token A, never by a token, so a new token A always means a new exchange. Concurrent calls for the same user share one exchange, and a refusal is never cached.
+
+## Before and after
+
+| | One token, passed through | Two tokens, exchanged |
+| --- | --- | --- |
+| A token leaked from the MCP server | opens the API | opens only the MCP server |
+| The API knows whom a token is for | no, and cannot check | yes, and refuses the rest |
+| Who decides that a server may reach the API | nobody: holding a token is enough | the authorization server, per client, on a list |
+| Acting for a user with no token of theirs | possible, through impersonation | not possible |
+| The API's audit trail | user and the user's client | user and the server that exchanged |
+| Requests to the authorization server | none extra | one exchange per user and token, then cached |
+| What the authorization server must implement | nothing | a grant, and the policy that guards it |
+| What can go wrong in a new way | | a cache to reason about; an exchange that can be refused or unavailable |
+| Rolling it out | | three services, in a fixed order |
+
+The costs are real, and they are all of one kind: more to build and operate. The gains are of another kind: things that were possible and should not have been, now are not.
+
+## What it took
+
+Four codebases changed, and the order they ship in is part of the design.
+
+1. **The authorization server** learned the grant and the six checks above. Each client gets two lists an operator maintains: the resources it serves, and the audiences it may exchange for.
+2. **The framework** does the exchange and the caching. A server built on mcp-rune names its backend once, and refuses to start in OAuth mode without it:
+
+   ```js
+   new OAuthService({
+     // …issuer, client id and secret
+     backend: { audience: config.oauth.backendAudience }
+   })
+   ```
+
+3. **The MCP server** gained that one option and one environment variable, and lost more than it gained: the table of stored tokens, the sessions, the machine-token route and the last trace of impersonation.
+4. **The API** checks the audience. This ships **last**: deployed any earlier, it would refuse the token A that the MCP server was still sending.
+
+There is one deliberate gap. A token that names no audience at all is still accepted by the API, because my command-line client does not ask for one yet. Closing it is the same change again, one client at a time.
+
+## What to take away
+
+- A bearer token is good wherever it is accepted. The only thing that limits where is the **audience**, and only if every server checks it.
+- A server that receives a token and a server that needs a token are two different situations, even when they are the same process. The first asks *about* a token. The second asks *for* one.
+- If two services accept the same token, neither of them is checking whom it is for.
+- RFC 8693 is small. The message is a page. The part worth your time is the policy behind it: who may exchange, which tokens, for which targets, and the rule that nothing ever grows.
