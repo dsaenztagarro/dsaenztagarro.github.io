@@ -1,0 +1,270 @@
+---
+/**
+ * A sequence diagram, drawn as SVG from a list of steps.
+ *
+ * A step is a message between two actors, a note on one actor, or a phase heading. A message may
+ * carry a token: `a` and `b` are the two audiences a post tells apart by colour, `bad` a message
+ * that should not succeed and does, `stop` one that is refused.
+ */
+interface Actor {
+  id: string;
+  label: string;
+  sub?: string;
+}
+type Tone = 'a' | 'b' | 'bad' | 'stop';
+type Step =
+  | { phase: string }
+  | { note: string[]; at: string; tone?: Tone }
+  | { from: string; to: string; text: string; detail?: string; reply?: boolean; tone?: Tone };
+
+interface Props {
+  /** Unique on the page: it names the arrowheads. */
+  id: string;
+  /** What the diagram shows, for a reader who cannot see it. */
+  label: string;
+  actors: Actor[];
+  steps: Step[];
+}
+
+const { id, label, actors, steps } = Astro.props;
+
+const WIDTH = 820;
+const EDGE = 96;
+const HEAD = 62;
+const gap = actors.length > 1 ? (WIDTH - 2 * EDGE) / (actors.length - 1) : 0;
+const x = (actor: string) => EDGE + actors.findIndex((a) => a.id === actor) * gap;
+
+let y = HEAD + 18;
+const rows = steps.map((step) => {
+  if ('phase' in step) {
+    y += 30;
+    const row = { kind: 'phase' as const, y, text: step.phase };
+    y += 14;
+    return row;
+  }
+  if ('note' in step) {
+    const height = 14 + step.note.length * 17;
+    const row = { kind: 'note' as const, y: y + 6, height, x: x(step.at), lines: step.note, tone: step.tone };
+    y += height + 22;
+    return row;
+  }
+  y += 36;
+  const x1 = x(step.from);
+  const x2 = x(step.to);
+  const row = { kind: 'message' as const, ...step, y, x1, x2, mid: (x1 + x2) / 2 };
+  y += step.detail ? 30 : 16;
+  return row;
+});
+const HEIGHT = y + 16;
+const NOTE = 236;
+const clamp = (centre: number) => Math.min(Math.max(centre, NOTE / 2 + 4), WIDTH - NOTE / 2 - 4);
+const letter = { a: 'A', b: 'B', bad: 'A', stop: 'A' };
+---
+
+<div class="sequence" role="img" aria-label={label}>
+  <svg viewBox={`0 0 ${WIDTH} ${HEIGHT}`} xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <defs>
+      {
+        ['plain', 'a', 'b', 'bad', 'stop'].map((tone) => (
+          <marker
+            id={`${id}-${tone}`}
+            class={`head ${tone}`}
+            viewBox="0 0 10 10"
+            refX="9"
+            refY="5"
+            markerWidth="7"
+            markerHeight="7"
+            orient="auto-start-reverse"
+          >
+            <path d="M0 0 L10 5 L0 10 z" />
+          </marker>
+        ))
+      }
+    </defs>
+
+    {
+      actors.map((actor) => (
+        <g>
+          <line class="lifeline" x1={x(actor.id)} y1={HEAD} x2={x(actor.id)} y2={HEIGHT - 6} />
+          <rect class="actor" x={x(actor.id) - 84} y="8" width="168" height={HEAD - 12} rx="8" />
+          <text class="actor-name" x={x(actor.id)} y={actor.sub ? 29 : 38}>{actor.label}</text>
+          {actor.sub && <text class="actor-sub" x={x(actor.id)} y="46">{actor.sub}</text>}
+        </g>
+      ))
+    }
+
+    {
+      rows.map((row) => {
+        if (row.kind === 'phase')
+          return (
+            <g>
+              <line class="phase-rule" x1="0" y1={row.y + 6} x2={WIDTH} y2={row.y + 6} />
+              <text class="phase" x="4" y={row.y}>{row.text}</text>
+            </g>
+          );
+        if (row.kind === 'note')
+          return (
+            <g class={`note ${row.tone ?? ''}`}>
+              <rect x={clamp(row.x) - NOTE / 2} y={row.y} width={NOTE} height={row.height} rx="6" />
+              {row.lines.map((line, index) => (
+                <text x={clamp(row.x)} y={row.y + 19 + index * 17}>{line}</text>
+              ))}
+            </g>
+          );
+        const tone = row.tone ?? 'plain';
+        const inset = row.x2 > row.x1 ? -3 : 3;
+        return (
+          <g class={`message ${tone} ${row.reply ? 'reply' : ''}`}>
+            <text class="text" x={row.mid} y={row.y - 15}>{row.text}</text>
+            <line x1={row.x1} y1={row.y} x2={row.x2 + inset} y2={row.y} marker-end={`url(#${id}-${tone})`} />
+            {row.tone && (
+              <g>
+                <circle cx={row.mid} cy={row.y} r="9.5" />
+                <text class="token" x={row.mid} y={row.y + 4}>{row.tone === 'stop' ? '✕' : letter[row.tone]}</text>
+              </g>
+            )}
+            {row.detail && <text class="detail" x={row.mid} y={row.y + 21}>{row.detail}</text>}
+          </g>
+        );
+      })
+    }
+  </svg>
+</div>
+
+<style>
+  .sequence {
+    --tone-a: var(--a-600);
+    --tone-a-soft: var(--a-50);
+    --tone-b: #0f766e;
+    --tone-b-soft: #ecfdf5;
+    --tone-bad: #b91c1c;
+    --tone-bad-soft: #fef2f2;
+    overflow-x: auto;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    box-shadow: var(--shadow-sm);
+    padding: 0.75rem;
+  }
+  svg {
+    display: block;
+    width: 100%;
+    min-width: 40rem;
+    height: auto;
+    font-family: var(--font-ui);
+  }
+  text {
+    text-anchor: middle;
+    fill: var(--ink);
+  }
+  .lifeline {
+    stroke: var(--line-strong);
+    stroke-dasharray: 3 5;
+  }
+  .actor {
+    fill: var(--paper-well);
+    stroke: var(--line-strong);
+  }
+  .actor-name {
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+  .actor-sub {
+    font-size: 11.5px;
+    fill: var(--muted);
+  }
+  .phase {
+    text-anchor: start;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    fill: var(--muted);
+  }
+  .phase-rule {
+    stroke: var(--line);
+  }
+  .note rect {
+    fill: var(--paper-well);
+    stroke: var(--line-strong);
+  }
+  .note text {
+    font-size: 12px;
+    fill: var(--n-700);
+  }
+  .note.b rect {
+    fill: var(--tone-b-soft);
+    stroke: var(--tone-b);
+  }
+  .note.bad rect,
+  .note.stop rect {
+    fill: var(--tone-bad-soft);
+    stroke: var(--tone-bad);
+  }
+  .message line {
+    stroke: var(--n-500);
+    stroke-width: 1.5;
+  }
+  .message.reply line {
+    stroke-dasharray: 5 4;
+  }
+  .message .text {
+    font-size: 12.5px;
+    font-weight: 500;
+    paint-order: stroke;
+    stroke: var(--surface);
+    stroke-width: 5px;
+    stroke-linejoin: round;
+  }
+  .message .detail {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    fill: var(--muted);
+    paint-order: stroke;
+    stroke: var(--surface);
+    stroke-width: 5px;
+    stroke-linejoin: round;
+  }
+  .message .token {
+    font-size: 10.5px;
+    font-weight: 700;
+    fill: #ffffff;
+  }
+  .message.a line {
+    stroke: var(--tone-a);
+  }
+  .message.a circle {
+    fill: var(--tone-a);
+  }
+  .message.b line {
+    stroke: var(--tone-b);
+  }
+  .message.b circle {
+    fill: var(--tone-b);
+  }
+  .message.bad line,
+  .message.stop line {
+    stroke: var(--tone-bad);
+  }
+  .message.bad circle,
+  .message.stop circle {
+    fill: var(--tone-bad);
+  }
+  .message.bad .text,
+  .message.stop .text {
+    fill: var(--tone-bad);
+  }
+  .head path {
+    fill: var(--n-500);
+  }
+  .head.a path {
+    fill: var(--tone-a);
+  }
+  .head.b path {
+    fill: var(--tone-b);
+  }
+  .head.bad path,
+  .head.stop path {
+    fill: var(--tone-bad);
+  }
+</style>

@@ -1,0 +1,101 @@
+---
+/**
+ * What an authorization server says about a token at introspection, as a card. `mark` names the
+ * member the text is about.
+ */
+interface Props {
+  title: string;
+  tone: 'a' | 'b';
+  fields: [string, string][];
+  mark?: string;
+  note?: string;
+}
+const { title, tone, fields, mark, note } = Astro.props;
+---
+
+<div class={`token-card ${tone}`}>
+  <p class="title"><span class="dot" aria-hidden="true">{tone === 'a' ? 'A' : 'B'}</span>{title}</p>
+  <dl>
+    {
+      fields.map(([name, value]) => (
+        <div class={name === mark ? 'mark' : ''}>
+          <dt>{name}</dt>
+          <dd>{value}</dd>
+        </div>
+      ))
+    }
+  </dl>
+  {note && <p class="note">{note}</p>}
+</div>
+
+<style>
+  .token-card {
+    --tone: var(--a-600);
+    --soft: var(--a-50);
+    border: 1px solid var(--line);
+    border-top: 3px solid var(--tone);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    box-shadow: var(--shadow-sm);
+    padding: 0.9rem 1rem 1rem;
+    font-family: var(--font-ui);
+  }
+  .token-card.b {
+    --tone: #0f766e;
+    --soft: #ecfdf5;
+  }
+  .title {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin: 0 0 0.6rem;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .dot {
+    display: inline-grid;
+    place-items: center;
+    width: 1.25rem;
+    height: 1.25rem;
+    border-radius: var(--radius-full);
+    background: var(--tone);
+    color: #ffffff;
+    font-size: 0.7rem;
+    font-weight: 700;
+  }
+  dl {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+  }
+  dl div {
+    display: grid;
+    grid-template-columns: 5.5rem 1fr;
+    gap: 0.5rem;
+    padding: 0.2rem 0.4rem;
+    border-radius: var(--radius-sm);
+  }
+  dt {
+    color: var(--muted);
+  }
+  dd {
+    margin: 0;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+  .mark {
+    background: var(--soft);
+  }
+  .mark dt,
+  .mark dd {
+    color: var(--tone);
+    font-weight: 600;
+  }
+  .note {
+    margin: 0.7rem 0 0;
+    font-size: var(--text-xs);
+    line-height: 1.5;
+    color: var(--muted);
+  }
+</style>
